@@ -1,0 +1,152 @@
+# 信桥 Go SDK
+
+## 目标
+
+为 Go 业务系统封装信桥通信协议与传输能力，避免每个接入方重复实现 HTTP 加解密、二维码申请、NSQ 监听和事件回执。
+
+SDK 不承载接入方业务流程，不决定用户是否有权限登录。
+
+## 功能范围
+
+| 能力 | SDK 负责 | 接入方负责 |
+|---|---|---|
+| HTTP 通信 | 按信桥协议构造、加密、发送请求，校验并解密响应 | 提供请求字段和处理调用结果 |
+| 二维码申请 | 发送调用方给定的 `agent_id`、`type`、`params`、`expire_seconds`，返回二维码结果 | 选择场景值并解释业务参数 |
+| NSQ 监听 | 创建消费者并将原始消息体及消息操作句柄交给调用方 | 决定何时完成或重投 NSQ 消息 |
+| 消息解密 | 显式解密调用方传入的信桥加密信封 | 决定何时解密及如何处理明文事件 |
+| 事件回执 | 按协议构造并发送 `event_ack` | 决定是否发送、何时发送及回执状态 |
+
+SDK 不映射 `open_id` 与业务用户，不维护账号白名单、登录会话、Cookie、权限或数据库，不根据 `qrcode_type` 执行业务流程。
+
+## 配置
+
+客户端配置暂定包含：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `BaseURL` | string | 信桥业务 HTTP 服务地址 |
+| `SourceSystem` | string | 信桥登记的业务系统标识 |
+| `CommunicationKey` | string | 双向通信密钥，仅保存在服务端 |
+| `HTTPClient` | `*http.Client` | 可选 HTTP 客户端；未提供时使用 SDK 默认客户端 |
+
+NSQ 使用独立配置，调用方分别指定事件消费的 NSQD、Topic、Channel，以及回执发布的 NSQD 和 Topic。不得把 NSQ 消费确认和信桥 `event_ack` 混为一项操作。
+仅使用二维码 HTTP 客户端时，NSQ 配置可以不提供。
+`EventMaxInFlight` 和 `EventMaxAttempts` 控制 go-nsq consumer；传 `0` 使用 go-nsq 默认值。
+
+## 公开 API
+
+### 客户端与二维码申请
+
+```go
+type Config struct {
+    BaseURL          string
+    SourceSystem     string
+    CommunicationKey string
+    HTTPClient       *http.Client
+    NSQ              NSQConfig
+}
+
+func NewClient(config Config) (*Client, error)
+
+type NSQConfig struct {
+    EventNSQDAddress string
+    EventTopic       string
+    EventChannel     string
+    EventMaxInFlight int
+    EventMaxAttempts uint16
+    AckNSQDAddress   string
+    AckTopic         string
+}
+
+type CreateQRCodeRequest struct {
+    AgentID       string
+    Type          string
+    Params        json.RawMessage
+    ExpireSeconds int
+}
+
+type QRCode struct {
+    ShortCode string
+    QRCodeURL string
+    ExpiresAt int64
+}
+
+func (c *Client) CreateQRCode(ctx context.Context, request CreateQRCodeRequest) (QRCode, error)
+```
+
+`Type` 和 `Params` 按调用方输入传递。SDK 不按类型补业务字段、设置场景默认有效期或解释 `Params`。通信协议格式与密文安全校验由 SDK 负责，业务字段校验由信桥接口和接入方各自负责。
+
+### NSQ 消费与显式解密
+
+消费者向调用方交付原始信封，不在后台替调用方解密或执行业务：
+
+```go
+type Delivery interface {
+    Body() []byte
+    Finish() error
+    Requeue(delay time.Duration) error
+}
+
+type EventConsumer interface {
+    Start(ctx context.Context, handler func(context.Context, Delivery)) error
+    Stop() error
+}
+
+func (c *Client) NewEventConsumer() (*EventConsumer, error)
+
+type Envelope struct {
+    SourceSystem string
+    MessageID    string
+    ReplyTo      string
+    Timestamp    int64
+    Nonce        string
+    Data         string
+}
+
+func (c *Client) DecryptEvent(body []byte) (Envelope, []byte, error)
+```
+
+调用方显式调用 `DecryptEvent`，得到经过信桥协议校验的外层信息和业务正文，再自行解析事件及处理业务。SDK 不根据 handler 的返回或业务内容自动调用 `Finish`、`Requeue`。
+
+### 信桥事件回执
+
+```go
+type AckStatus string
+
+const (
+    AckReceived AckStatus = "received"
+    AckFailed   AckStatus = "failed"
+)
+
+func (c *Client) PublishEventAck(ctx context.Context, messageID string, status AckStatus, detail string) error
+```
+
+调用方传入收到事件的外层 `message_id`。SDK 为回执生成新的 nonce 并按信桥协议加密发布；是否发送回执及选择何种状态由调用方决定。
+
+## 通信规则
+
+- HTTP 二维码申请使用 `POST /api/business/wechat/qrcode` 的加密信封；AAD context 使用实际 HTTP 方法和路径，请求状态为 `0`，响应按实际 HTTP 状态解密。
+- NSQ 事件及回执使用 context `nsq`、状态 `0`、空 `reply_to`。回执外层 `message_id` 沿用对应事件编号，每次加密生成新 nonce。
+- HTTP 和 NSQ 信封按信桥当前协议严格校验；密钥、完整密文和解密正文不得写入 SDK 日志。
+- SDK 不对二维码创建 HTTP 请求做自动重试，避免一次调用隐式创建多个二维码。
+- 二维码 HTTP 请求不跟随重定向；redirect 响应原样交给调用方检查。
+- NSQ `Finish`/`Requeue` 与向信桥发送 `event_ack` 是分开的操作，由接入方明确调用。
+
+## 验收标准
+
+1. Go 接入方可通过版本化 Go module 引入 SDK，无须复制 SDK 源文件。
+2. 二维码申请通过信桥协议加密请求并解密响应，返回 `short_code`、`qrcode_url`、`expires_at`。
+3. SDK 不限制 `type` 为特定业务场景，不解释、改写或补齐 `params`。
+4. NSQ 消费接口可交付原始信封，调用方可显式调用 SDK 解密，并独立控制 NSQ `Finish` 或 `Requeue`。
+5. 事件回执由调用方显式触发，并沿用关联事件的外层 `message_id`。
+6. SDK 不实现 OpenID 账号映射、登录权限、登录态或业务数据库操作。
+7. SDK 不隐式重试二维码申请、自动处理业务事件或自动发送业务回执。
+8. SDK 的信封字段、AAD、加密结果和错误校验与信桥协议一致。
+
+## 暂不包含
+
+- Web 页面、登录二维码展示页面和浏览器轮询。
+- 业务账号白名单、OpenID 绑定、登录会话及权限管理。
+- 业务系统数据库 schema 或登录结果存储。
+- 自动业务重试、自动补发、自动事件回执策略。
+- 非 Go 语言 SDK。
