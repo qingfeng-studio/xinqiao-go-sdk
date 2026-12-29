@@ -1,6 +1,6 @@
 # xinqiao-go-sdk
 
-信桥 Go SDK，封装公众号状态查询、二维码申请、加密信封、NSQ 原始消息监听和事件回执。SDK 只提供协议与传输能力，不包含业务账号映射、权限或登录态逻辑。
+信桥 Go SDK，封装公众号状态查询、二维码申请、微信解绑、加密信封、NSQ 原始消息监听和事件回执。SDK 只提供协议与传输能力，不包含业务账号映射、权限或登录态逻辑。
 
 ## 安装
 
@@ -37,6 +37,31 @@ if err != nil {
 ```
 
 `Type`、`AgentID`、`Params` 和 `ExpireSeconds` 由调用方给定。SDK 不解释业务参数或选择二维码用途。
+
+## 微信解绑
+
+接入方先校验操作人权限，从本地读取目标账号的绑定信息，再使用上面的 `client` 同步调用。无需配置 NSQ。
+
+```go
+result, err := client.UnbindWechat(ctx, xinqiao.UnbindWechatRequest{
+    AgentID: "2",
+    AppID:   "wx001",
+    UserID:  "100",
+    OpenID:  "openid_A",
+})
+if err != nil {
+    var businessErr *xinqiao.BusinessError
+    if errors.As(err, &businessErr) && businessErr.Code == "BINDING_CONFLICT" {
+        return fmt.Errorf("账号已绑定其他微信，保留本地绑定: %w", err)
+    }
+    return err
+}
+if result.Unbound {
+    // 信桥端已无此绑定，接入方可清除本地仍匹配的绑定。
+}
+```
+
+原本无绑定或已解绑也返回成功。调用失败时保留本地绑定，超时不代表信桥未执行。SDK 不自动重试或发送回执。错误码和响应示例见[信桥 Go SDK-接口文档.md](docs/接口文档/信桥%20Go%20SDK-接口文档.md#微信解绑)。
 
 ## 接收扫码事件
 
