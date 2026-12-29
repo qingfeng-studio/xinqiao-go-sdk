@@ -77,6 +77,61 @@ SDK 向 `POST /api/business/wechat/qrcode` 发送加密请求，AAD context 为 
 - `ErrDeliveryResolved`：对同一 NSQ 投递重复调用 `Finish`/`Requeue`。
 - 其他错误：HTTP 传输或本地序列化错误。
 
+## 微信解绑
+
+`Client.UnbindWechat` 同步请求信桥解除指定业务账号的微信绑定，不影响同一微信绑定的其他账号。使用 `POST /api/business/wechat/unbind`，通过客户端的 `SourceSystem` 和 `CommunicationKey` 认证，无需后台登录或 NSQ 配置。接入方负责校验操作人权限。
+
+```go
+type UnbindWechatRequest struct {
+    AgentID string `json:"agent_id"` // 业务系统内的主体标识
+    AppID   string `json:"app_id"`   // 主体当前关联的公众号标识
+    UserID  string `json:"user_id"`  // 目标业务账号标识
+    OpenID  string `json:"open_id"`  // 待解绑的微信用户标识
+}
+
+type UnbindWechatResult struct {
+    Unbound bool `json:"unbound"` // 信桥端目标账号已无绑定
+}
+
+func (c *Client) UnbindWechat(ctx context.Context, input UnbindWechatRequest) (UnbindWechatResult, error)
+```
+
+`ctx` 必填且不能为 `nil`。四个请求字段均为必填字符串，无默认值，不得为空或带首尾空白。`agent_id`、`user_id` 各最多 64 个字符，`app_id` 最多 64 字节，`open_id` 最多 128 字节。SDK 原样传递业务字段，由信桥校验。以下为加密前的请求及响应正文。
+
+请求：
+
+```json
+{"agent_id":"2","app_id":"wx001","user_id":"100","open_id":"openid_A"}
+```
+
+成功（HTTP 200）：
+
+```json
+{"code":"SUCCESS","message":"微信解绑成功","data":{"unbound":true}}
+```
+
+失败（HTTP 409）：
+
+```json
+{"code":"BINDING_CONFLICT","message":"该账号已绑定其他微信，无法解绑","data":null}
+```
+
+`code` 和 `message` 分别为字符串结果码和本地化说明。成功时 `data` 是包含布尔字段 `unbound` 的对象，业务失败时为 `null`。只有 HTTP 200、`code=SUCCESS` 且 `data.unbound=true` 才返回 `Unbound=true` 和空错误。无记录、已解绑也算成功，不表示本次一定修改了记录。
+
+| HTTP | `*BusinessError.Code` | 说明 |
+|---|---|---|
+| 400 | `INVALID_PARAMETERS` | 请求参数无效 |
+| 404 | `SUBJECT_NOT_FOUND` | 本系统内未找到有效主体 |
+| 409 | `WECHAT_ACCOUNT_MISMATCH` | 主体未关联指定公众号，或关联、配置版本已变更 |
+| 409 | `BINDING_CONFLICT` | 账号已绑定其他微信，原绑定保留 |
+| 409 | `REQUEST_REPLAYED` | 请求信封已使用 |
+| 503 | `UNBIND_FAILED` | 信桥读取主体、公众号或执行解绑事务失败 |
+| 503 | `QUERY_FAILED` | 防重放服务不可用 |
+
+失败时返回零值结果和非空错误。空响应或 `code=SUCCESS` 但 HTTP 状态不是 200 时返回 `*HTTPStatusError`。信封校验失败、响应关联不匹配或成功正文中的 `unbound` 缺失、类型错误或不为 `true` 时，错误可用 `errors.Is(err, xinqiao.ErrInvalidEnvelope)` 判断。客户端已关闭返回 `ErrClientClosed`；请求取消、超时和其他通信错误均不能确认解绑成功。
+
+SDK 不自动重试、不发送回执、不修改本地账号。接入方决定重试时，使用原目标身份再次调用，SDK 会生成新信封。
+
 ## NSQ 事件监听与解密
 
 `Envelope` 是信桥六字段加密信封，包含 `source_system`、`message_id`、`reply_to`、`timestamp`、`nonce` 和 `data`。

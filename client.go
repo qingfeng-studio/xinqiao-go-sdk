@@ -17,6 +17,7 @@ import (
 )
 
 const qrcodePath = "/api/business/wechat/qrcode"
+const wechatUnbindPath = "/api/business/wechat/unbind" // 业务系统同步解除微信绑定的接口路径
 
 var (
 	// ErrInvalidConfig indicates missing or malformed SDK configuration.
@@ -234,6 +235,32 @@ func (c *Client) GetWechatStatus(ctx context.Context, agentID string) (WechatSta
 	return status, nil
 }
 
+// UnbindWechatRequest 指定要解除的业务账号与微信身份。
+type UnbindWechatRequest struct {
+	AgentID string `json:"agent_id"` // 业务系统内的主体标识
+	AppID   string `json:"app_id"`   // 主体当前关联的公众号标识
+	UserID  string `json:"user_id"`  // 目标业务账号标识
+	OpenID  string `json:"open_id"`  // 该公众号下待解绑的微信用户标识
+}
+
+// UnbindWechatResult 表示信桥处理完成时目标账号的解绑状态。
+type UnbindWechatResult struct {
+	Unbound bool `json:"unbound"` // 目标账号已无绑定，包括原本未绑定的情况
+}
+
+// UnbindWechat 同步请求信桥解除指定绑定，不自动重试或修改接入方数据。
+func (c *Client) UnbindWechat(ctx context.Context, input UnbindWechatRequest) (UnbindWechatResult, error) {
+	data, err := c.post(ctx, wechatUnbindPath, input)
+	if err != nil {
+		return UnbindWechatResult{}, err
+	}
+	var result UnbindWechatResult
+	if json.Unmarshal(data, &result) != nil || !result.Unbound {
+		return UnbindWechatResult{}, fmt.Errorf("%w: invalid WeChat unbind data", ErrInvalidEnvelope)
+	}
+	return result, nil
+}
+
 func (c *Client) post(ctx context.Context, path string, input any) (json.RawMessage, error) {
 	if ctx == nil {
 		return nil, errors.New("context 不能为空")
@@ -308,7 +335,8 @@ func (c *Client) post(ctx context.Context, path string, input any) (json.RawMess
 			Message:    businessResponse.Message,
 		}
 	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices ||
+		(path == wechatUnbindPath && response.StatusCode != http.StatusOK) {
 		return nil, &HTTPStatusError{HTTPStatus: response.StatusCode}
 	}
 	if len(bytes.TrimSpace(businessResponse.Data)) == 0 ||
