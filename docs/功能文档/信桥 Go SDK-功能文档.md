@@ -2,7 +2,7 @@
 
 ## 目标
 
-为 Go 业务系统封装信桥通信协议与传输能力，避免每个接入方重复实现 HTTP 加解密、二维码申请、NSQ 监听和事件回执。
+为 Go 业务系统封装信桥通信协议与传输能力，避免每个接入方重复实现 HTTP 加解密、公众号状态查询、二维码申请、NSQ 监听和事件回执。
 
 SDK 不承载接入方业务流程，不决定用户是否有权限登录。
 
@@ -11,6 +11,7 @@ SDK 不承载接入方业务流程，不决定用户是否有权限登录。
 | 能力 | SDK 负责 | 接入方负责 |
 |---|---|---|
 | HTTP 通信 | 按信桥协议构造、加密、发送请求，校验并解密响应 | 提供请求字段和处理调用结果 |
+| 公众号状态查询 | 按 `agent_id` 查询当前业务系统下该主体关联的公众号，返回信桥的状态数据 | 根据查询结果选择绑定范围、判断能否执行业务操作 |
 | 二维码申请 | 发送调用方给定的 `agent_id`、`type`、`params`、`expire_seconds`，返回二维码结果 | 选择场景值并解释业务参数 |
 | NSQ 监听 | 创建消费者并将原始消息体及消息操作句柄交给调用方 | 决定何时完成或重投 NSQ 消息 |
 | 消息解密 | 显式解密调用方传入的信桥加密信封 | 决定何时解密及如何处理明文事件 |
@@ -30,7 +31,7 @@ SDK 不映射 `open_id` 与业务用户，不维护账号白名单、登录会�
 | `HTTPClient` | `*http.Client` | 可选 HTTP 客户端；未提供时使用 SDK 默认客户端 |
 
 NSQ 使用独立配置，调用方分别指定事件消费的 NSQD、Topic、Channel，以及回执发布的 NSQD 和 Topic。不得把 NSQ 消费确认和信桥 `event_ack` 混为一项操作。
-仅使用二维码 HTTP 客户端时，NSQ 配置可以不提供。
+仅使用公众号状态查询或二维码申请等 HTTP 能力时，NSQ 配置可以不提供。
 `EventMaxInFlight` 和 `EventMaxAttempts` 控制 go-nsq consumer；传 `0` 使用 go-nsq 默认值。
 
 ## 公开 API
@@ -75,6 +76,19 @@ func (c *Client) CreateQRCode(ctx context.Context, request CreateQRCodeRequest) 
 ```
 
 `Type` 和 `Params` 按调用方输入传递。SDK 不按类型补业务字段、设置场景默认有效期或解释 `Params`。通信协议格式与密文安全校验由 SDK 负责，业务字段校验由信桥接口和接入方各自负责。
+
+### 公众号状态查询
+
+调用方通过 `Client.GetWechatStatus(ctx, agentID)` 查询指定主体。业务系统身份取自客户端的 `SourceSystem`，请求正文只传字符串 `agent_id`。
+
+| 成功响应的 `data` 字段 | 类型 | 含义 |
+|---|---|---|
+| `agent_id` | string | 本次查询的业务主体 ID |
+| `app_id` | string | 当前关联的公众号 AppID，未配置时为空字符串 |
+| `config_status` | integer | 配置状态：0 未配置、1 配置中、2 已完成 |
+| `status` | integer 或 null | 管理状态：0 禁用、1 启用，未配置时为 `null` |
+
+SDK 保留未配置、禁用和启用的区别，不把查询成功解释为公众号可用。主体不存在等业务错误、HTTP 错误和协议错误沿用现有 HTTP 错误处理，不将查询失败转换为未配置。SDK 不决定用户绑定或登录结果。
 
 ### NSQ 消费与显式解密
 
@@ -125,10 +139,10 @@ func (c *Client) PublishEventAck(ctx context.Context, messageID string, status A
 
 ## 通信规则
 
-- HTTP 二维码申请使用 `POST /api/business/wechat/qrcode` 的加密信封；AAD context 使用实际 HTTP 方法和路径，请求状态为 `0`，响应按实际 HTTP 状态解密。
+- 公众号状态查询使用 `POST /api/business/wechat/status`，二维码申请使用 `POST /api/business/wechat/qrcode`。两者复用信桥 HTTP 加密信封，AAD context 使用各自实际的 HTTP 方法和路径，请求状态为 `0`，响应按实际 HTTP 状态解密并核对 `reply_to`。
 - NSQ 事件及回执使用 context `nsq`、状态 `0`、空 `reply_to`。回执外层 `message_id` 沿用对应事件编号，每次加密生成新 nonce。
 - HTTP 和 NSQ 信封按信桥当前协议严格校验；密钥、完整密文和解密正文不得写入 SDK 日志。
-- SDK 不对二维码创建 HTTP 请求做自动重试，避免一次调用隐式创建多个二维码。
+- SDK 不自动重试公众号状态查询或二维码申请。
 - 二维码 HTTP 请求不跟随重定向；redirect 响应原样交给调用方检查。
 - NSQ `Finish`/`Requeue` 与向信桥发送 `event_ack` 是分开的操作，由接入方明确调用。
 
@@ -142,6 +156,7 @@ func (c *Client) PublishEventAck(ctx context.Context, messageID string, status A
 6. SDK 不实现 OpenID 账号映射、登录权限、登录态或业务数据库操作。
 7. SDK 不隐式重试二维码申请、自动处理业务事件或自动发送业务回执。
 8. SDK 的信封字段、AAD、加密结果和错误校验与信桥协议一致。
+9. 无需配置 NSQ 即可按主体查询公众号状态。成功时返回上述四个字段，未配置时保留 `status=null`，不与禁用混淆；查询失败返回对应错误，不自动重试。
 
 ## 暂不包含
 

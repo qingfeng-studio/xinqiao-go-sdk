@@ -37,6 +37,15 @@ func (c *Client) Close() error
 
 `Close` 阻止客户端后续操作并停止 SDK 创建的 event_ack producer；调用方需先单独停止已创建的 event consumer。
 
+## 公众号状态查询
+
+`status, err := client.GetWechatStatus(ctx, "1")` 返回 (WechatStatus, error)。POST /api/business/wechat/status 使用客户端 SourceSystem 与 CommunicationKey 的 HTTP 信封，无需 NSQ 或后台登录。以下示例为解密后的正文。
+
+- 请求 `{"agent_id":"1"}`。agent_id 必填字符串，1 至 64 字符，首尾无空白，无默认值。
+- 成功 `{"code":"SUCCESS","message":"查询成功","data":{"agent_id":"1","app_id":"wxDemo","config_status":2,"status":1}}`。agent_id 和 app_id 为字符串，config_status 为整数（0 未配置、1 配置中、2 完成），status 为 *int（0 禁用、1 启用）。未关联时 app_id 为空字符串、config_status 为 0、status 为 null（nil）。
+- 失败 `{"code":"SUBJECT_NOT_FOUND","message":"主体不存在或已删除","data":null}`。400 INVALID_PARAMETERS 参数不合法、404 SUBJECT_NOT_FOUND 主体不存在、503 QUERY_FAILED 查询失败返回 *BusinessError。无信封的 HTTP 错误返回 *HTTPStatusError；协议错误见下方错误说明。
+- 不自动重试、不缓存状态。调用方校验主体、选择当前公众号并判断可用性。
+
 ## 二维码申请
 
 ```go

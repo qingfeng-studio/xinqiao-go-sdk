@@ -1,6 +1,6 @@
 # xinqiao-go-sdk
 
-信桥 Go SDK，封装二维码申请、加密信封、NSQ 原始消息监听和事件回执。SDK 只提供协议与传输能力，不包含业务账号映射、权限或登录态逻辑。
+信桥 Go SDK，封装公众号状态查询、二维码申请、加密信封、NSQ 原始消息监听和事件回执。SDK 只提供协议与传输能力，不包含业务账号映射、权限或登录态逻辑。
 
 ## 安装
 
@@ -9,6 +9,10 @@ go get github.com/qingfeng-studio/xinqiao-go-sdk
 ```
 
 需要 Go 1.22 或更新版本。
+
+## 查询主体当前公众号
+
+使用下方初始化的 client 调用 `status, err := client.GetWechatStatus(ctx, "1")`。返回 AgentID、AppID、ConfigStatus 和可空的 Status（*int）。先检查 err 和返回的主体，再解引用非空状态。SDK 不自动重试。详见 [信桥 Go SDK-接口文档.md](<docs/接口文档/信桥 Go SDK-接口文档.md#公众号状态查询>)。
 
 ## 创建二维码
 

@@ -138,87 +138,11 @@ func rejectRedirects(*http.Request, []*http.Request) error {
 // CreateQRCode encrypts and submits one QR-code request; it does not retry the request.
 func (c *Client) CreateQRCode(ctx context.Context, input QRCodeRequest) (QRCode, error) {
 	var result QRCode
-	if ctx == nil {
-		return result, errors.New("context 不能为空")
-	}
-	if err := c.ensureOpen(); err != nil {
-		return result, err
-	}
-	plaintext, err := json.Marshal(input)
-	if err != nil {
-		return result, fmt.Errorf("序列化二维码请求失败: %w", err)
-	}
-	envelope, err := encryptEnvelope(c.key, c.sourceSystem, qrcodeRequestContext, "", 0, plaintext, "")
-	if err != nil {
-		return result, fmt.Errorf("加密二维码请求失败: %w", err)
-	}
-	body, err := json.Marshal(envelope)
-	if err != nil {
-		return result, fmt.Errorf("序列化信桥信封失败: %w", err)
-	}
-	if len(body) > maxHTTPBodyBytes {
-		return result, fmt.Errorf("%w: HTTP 请求超过 %d 字节", ErrInvalidEnvelope, maxHTTPBodyBytes)
-	}
-
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+qrcodePath, bytes.NewReader(body))
+	data, err := c.post(ctx, qrcodePath, input)
 	if err != nil {
 		return result, err
 	}
-	request.Header.Set("Content-Type", "application/json")
-	response, err := c.httpClient.Do(request)
-	if err != nil {
-		return result, fmt.Errorf("调用信桥二维码接口失败: %w", err)
-	}
-	defer response.Body.Close()
-
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxNSQBodyBytes+1))
-	if err != nil {
-		return result, fmt.Errorf("读取信桥二维码响应失败: %w", err)
-	}
-	if len(responseBody) > maxNSQBodyBytes {
-		return result, fmt.Errorf("%w: HTTP 响应超过 %d 字节", ErrInvalidEnvelope, maxNSQBodyBytes)
-	}
-	if len(responseBody) == 0 {
-		return result, &HTTPStatusError{HTTPStatus: response.StatusCode}
-	}
-
-	responseEnvelope, err := decodeEnvelope(responseBody, maxNSQBodyBytes)
-	if err != nil {
-		return result, err
-	}
-	if responseEnvelope.ReplyTo != envelope.MessageID {
-		return result, ErrInvalidEnvelope
-	}
-	responsePlaintext, err := decryptEnvelope(
-		c.key, responseEnvelope, c.sourceSystem, qrcodeRequestContext, response.StatusCode,
-	)
-	if err != nil {
-		return result, err
-	}
-
-	var businessResponse struct {
-		Code    string          `json:"code"`    // Signal Bridge business result code.
-		Message string          `json:"message"` // Localized result description.
-		Data    json.RawMessage `json:"data"`    // QR-code data on success.
-	}
-	if err := json.Unmarshal(responsePlaintext, &businessResponse); err != nil {
-		return result, fmt.Errorf("%w: invalid business response", ErrInvalidEnvelope)
-	}
-	if businessResponse.Code != "SUCCESS" {
-		return result, &BusinessError{
-			HTTPStatus: response.StatusCode,
-			Code:       businessResponse.Code,
-			Message:    businessResponse.Message,
-		}
-	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return result, &HTTPStatusError{HTTPStatus: response.StatusCode}
-	}
-	if len(bytes.TrimSpace(businessResponse.Data)) == 0 ||
-		bytes.Equal(bytes.TrimSpace(businessResponse.Data), []byte("null")) {
-		return result, fmt.Errorf("%w: missing QR-code data", ErrInvalidEnvelope)
-	}
-	if err := json.Unmarshal(businessResponse.Data, &result); err != nil {
+	if err := json.Unmarshal(data, &result); err != nil {
 		return QRCode{}, fmt.Errorf("%w: invalid QR-code data", ErrInvalidEnvelope)
 	}
 	if result.ShortCode == "" || result.QRCodeURL == "" || result.ExpiresAt <= 0 {
@@ -284,4 +208,112 @@ func (c *Client) ensureOpen() error {
 		return ErrClientClosed
 	}
 	return nil
+}
+
+// WechatStatus 保存信桥返回的主体当前公众号配置和管理状态。
+type WechatStatus struct {
+	AgentID      string `json:"agent_id"`      // 业务系统内主体标识
+	AppID        string `json:"app_id"`        // 公众号标识，未关联时为空
+	ConfigStatus int    `json:"config_status"` // 配置进度
+	Status       *int   `json:"status"`        // 管理状态，未配置时为空
+}
+
+// GetWechatStatus 查询主体的当前公众号，不缓存、不判断业务可用性。
+func (c *Client) GetWechatStatus(ctx context.Context, agentID string) (WechatStatus, error) {
+	data, err := c.post(ctx, "/api/business/wechat/status", map[string]string{"agent_id": agentID})
+	if err != nil {
+		return WechatStatus{}, err
+	}
+	var status WechatStatus
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &status) != nil || json.Unmarshal(data, &fields) != nil || status.AgentID == "" ||
+		fields["status"] == nil || fields["app_id"] == nil || fields["config_status"] == nil ||
+		string(fields["app_id"]) == "null" || string(fields["config_status"]) == "null" {
+		return WechatStatus{}, fmt.Errorf("%w: invalid WeChat status data", ErrInvalidEnvelope)
+	}
+	return status, nil
+}
+
+func (c *Client) post(ctx context.Context, path string, input any) (json.RawMessage, error) {
+	if ctx == nil {
+		return nil, errors.New("context 不能为空")
+	}
+	if err := c.ensureOpen(); err != nil {
+		return nil, err
+	}
+	plaintext, err := json.Marshal(input)
+	if err != nil {
+		return nil, fmt.Errorf("序列化HTTP请求失败: %w", err)
+	}
+	envelope, err := encryptEnvelope(c.key, c.sourceSystem, http.MethodPost+" "+path, "", 0, plaintext, "")
+	if err != nil {
+		return nil, fmt.Errorf("加密HTTP请求失败: %w", err)
+	}
+	body, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, fmt.Errorf("序列化信桥信封失败: %w", err)
+	}
+	if len(body) > maxHTTPBodyBytes {
+		return nil, fmt.Errorf("%w: HTTP 请求超过 %d 字节", ErrInvalidEnvelope, maxHTTPBodyBytes)
+	}
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := c.httpClient.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("调用信桥HTTP接口失败: %w", err)
+	}
+	defer response.Body.Close()
+
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxNSQBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("读取信桥HTTP响应失败: %w", err)
+	}
+	if len(responseBody) > maxNSQBodyBytes {
+		return nil, fmt.Errorf("%w: HTTP 响应超过 %d 字节", ErrInvalidEnvelope, maxNSQBodyBytes)
+	}
+	if len(responseBody) == 0 {
+		return nil, &HTTPStatusError{HTTPStatus: response.StatusCode}
+	}
+
+	responseEnvelope, err := decodeEnvelope(responseBody, maxNSQBodyBytes)
+	if err != nil {
+		return nil, err
+	}
+	if responseEnvelope.ReplyTo != envelope.MessageID {
+		return nil, ErrInvalidEnvelope
+	}
+	responsePlaintext, err := decryptEnvelope(
+		c.key, responseEnvelope, c.sourceSystem, http.MethodPost+" "+path, response.StatusCode,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	var businessResponse struct {
+		Code    string          `json:"code"`    // Signal Bridge business result code.
+		Message string          `json:"message"` // Localized result description.
+		Data    json.RawMessage `json:"data"`    // Business data on success.
+	}
+	if err := json.Unmarshal(responsePlaintext, &businessResponse); err != nil {
+		return nil, fmt.Errorf("%w: invalid business response", ErrInvalidEnvelope)
+	}
+	if businessResponse.Code != "SUCCESS" {
+		return nil, &BusinessError{
+			HTTPStatus: response.StatusCode,
+			Code:       businessResponse.Code,
+			Message:    businessResponse.Message,
+		}
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return nil, &HTTPStatusError{HTTPStatus: response.StatusCode}
+	}
+	if len(bytes.TrimSpace(businessResponse.Data)) == 0 ||
+		bytes.Equal(bytes.TrimSpace(businessResponse.Data), []byte("null")) {
+		return nil, fmt.Errorf("%w: missing business data", ErrInvalidEnvelope)
+	}
+	return businessResponse.Data, nil
 }
