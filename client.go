@@ -17,7 +17,6 @@ import (
 )
 
 const qrcodePath = "/api/business/wechat/qrcode"
-const wechatUnbindPath = "/api/business/wechat/unbind" // 业务系统同步解除微信绑定的接口路径
 
 var (
 	// ErrInvalidConfig indicates missing or malformed SDK configuration.
@@ -34,17 +33,17 @@ type Config struct {
 	SourceSystem     string       // Registered business-system identifier.
 	CommunicationKey string       // 32-byte shared key encoded as unpadded Base64URL.
 	HTTPClient       *http.Client // Optional HTTP client; nil uses the SDK default.
-	NSQ              NSQConfig    // Optional NSQ settings for event delivery and receipts.
+	NSQ              NSQConfig    // Optional NSQ settings for events, receipts and unbind notifications.
 }
 
-// NSQConfig contains independent receive and receipt-publish settings.
+// NSQConfig contains independent event receive and command publish settings.
 type NSQConfig struct {
 	EventNSQDAddress string // NSQD address that receives 信桥 events.
 	EventTopic       string // Topic used by 信桥 to publish events.
 	EventChannel     string // Channel used by this business-system consumer.
 	EventMaxInFlight int    // Optional consumer concurrency; zero uses go-nsq's default.
 	EventMaxAttempts uint16 // Optional delivery attempt limit; zero uses go-nsq's default.
-	AckNSQDAddress   string // NSQD address that receives event_ack commands.
+	AckNSQDAddress   string // NSQD address that receives event_ack and unbind commands.
 	AckTopic         string // Topic configured as the 信桥 listener topic.
 }
 
@@ -196,7 +195,7 @@ func (c *Client) getAckProducerLocked() (*nsq.Producer, error) {
 	}
 	producer, err := newNSQProducer(c.nsqConfig.AckNSQDAddress)
 	if err != nil {
-		return nil, fmt.Errorf("创建信桥回执 NSQ producer 失败: %w", err)
+		return nil, fmt.Errorf("创建信桥指令 NSQ producer 失败: %w", err)
 	}
 	c.ackProducer = producer
 	return producer, nil
@@ -233,32 +232,6 @@ func (c *Client) GetWechatStatus(ctx context.Context, agentID string) (WechatSta
 		return WechatStatus{}, fmt.Errorf("%w: invalid WeChat status data", ErrInvalidEnvelope)
 	}
 	return status, nil
-}
-
-// UnbindWechatRequest 指定要解除的业务账号与微信身份。
-type UnbindWechatRequest struct {
-	AgentID string `json:"agent_id"` // 业务系统内的主体标识
-	AppID   string `json:"app_id"`   // 主体当前关联的公众号标识
-	UserID  string `json:"user_id"`  // 目标业务账号标识
-	OpenID  string `json:"open_id"`  // 该公众号下待解绑的微信用户标识
-}
-
-// UnbindWechatResult 表示信桥处理完成时目标账号的解绑状态。
-type UnbindWechatResult struct {
-	Unbound bool `json:"unbound"` // 目标账号已无绑定，包括原本未绑定的情况
-}
-
-// UnbindWechat 同步请求信桥解除指定绑定，不自动重试或修改接入方数据。
-func (c *Client) UnbindWechat(ctx context.Context, input UnbindWechatRequest) (UnbindWechatResult, error) {
-	data, err := c.post(ctx, wechatUnbindPath, input)
-	if err != nil {
-		return UnbindWechatResult{}, err
-	}
-	var result UnbindWechatResult
-	if json.Unmarshal(data, &result) != nil || !result.Unbound {
-		return UnbindWechatResult{}, fmt.Errorf("%w: invalid WeChat unbind data", ErrInvalidEnvelope)
-	}
-	return result, nil
 }
 
 func (c *Client) post(ctx context.Context, path string, input any) (json.RawMessage, error) {
@@ -335,8 +308,7 @@ func (c *Client) post(ctx context.Context, path string, input any) (json.RawMess
 			Message:    businessResponse.Message,
 		}
 	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices ||
-		(path == wechatUnbindPath && response.StatusCode != http.StatusOK) {
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return nil, &HTTPStatusError{HTTPStatus: response.StatusCode}
 	}
 	if len(bytes.TrimSpace(businessResponse.Data)) == 0 ||
