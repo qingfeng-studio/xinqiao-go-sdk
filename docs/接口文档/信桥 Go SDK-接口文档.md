@@ -13,6 +13,7 @@ type Config struct {
     BaseURL          string
     SourceSystem     string
     CommunicationKey string
+    CommunicationType string
     HTTPClient       *http.Client
     NSQ              NSQConfig
 }
@@ -31,11 +32,12 @@ func NewClient(config Config) (*Client, error)
 func (c *Client) Close() error
 ```
 
-`BaseURL` 必须使用 HTTP 或 HTTPS，不能带 userinfo、query 或 fragment。`SourceSystem` 与 `CommunicationKey` 必填；密钥必须是 32 字节随机值的无填充 Base64URL 编码。`HTTPClient` 可选，省略时 SDK 使用 15 秒超时的客户端。SDK 不跟随 HTTP 重定向。NSQ 配置仅在调用 NSQ 能力时要求对应字段。
-`EventMaxInFlight` 和 `EventMaxAttempts` 是 NSQ 传输参数，传 `0` 时采用 go-nsq 默认值。
-二维码请求不跟随 HTTP 重定向，收到 3xx 时返回 `*HTTPStatusError`。
+`BaseURL` 必须使用 HTTP 或 HTTPS，不能带 userinfo、query 或 fragment。`SourceSystem` 与 `CommunicationKey` 必填；密钥必须是 32 字节随机值的无填充 Base64URL 编码。`HTTPClient` 可选，状态查询及二维码申请默认超时 15 秒，HTTP 业务指令固定 5 秒。调用方可通过 `ctx` 提前取消。SDK 不跟随 HTTP 重定向。
 
-`Close` 阻止客户端后续操作并停止回执和解绑通知共用的 NSQ producer；调用方需先单独停止已创建的 event consumer。
+- `CommunicationType` 为空或 `xinqiao.CommunicationHTTP`（`"http"`）时忽略 NSQ 配置；`xinqiao.CommunicationNSQ`（`"nsq"`）显式选择 NSQ。其他值返回 `ErrInvalidConfig`。升级时原队列接入方必须显式选择 NSQ。
+- NSQ 消费组 `EventNSQDAddress/EventTopic/EventChannel` 和发布组 `AckNSQDAddress/AckTopic` 分别全空或完整填写。地址为 `主机:TCP端口`，端口 1 至 65535。Topic、Channel 遵循 go-nsq 命名规则，`EventTopic` 不允许 `#ephemeral`。`EventMaxInFlight` 不能为负，和 `EventMaxAttempts` 一样，传 `0` 使用 go-nsq 默认值。
+- `NewClient` 只校验配置，不连接队列。部分配置、通道不匹配或调用未配置的队列能力返回包装的 `ErrInvalidConfig`。两种方式均可查询状态和申请二维码。
+- `Close` 阻止后续操作并停止回执和业务指令共用的 NSQ producer；调用方需先单独停止已创建的 event consumer。
 
 ## 公众号状态查询
 
@@ -77,11 +79,90 @@ SDK 向 `POST /api/business/wechat/qrcode` 发送加密请求，AAD context 为 
 - `ErrDeliveryResolved`：对同一 NSQ 投递重复调用 `Finish`/`Requeue`。
 - 其他错误：HTTP 传输或本地序列化错误。
 
+## HTTP 事件与回执
+
+```go
+func (c *Client) DecryptHTTPEvent(request *http.Request) (HTTPEvent, []byte, error)
+func (c *Client) EncryptHTTPAck(event HTTPEvent, httpStatus int, status AckStatus, detail string) ([]byte, error)
+```
+
+仅 HTTP 模式可用。信桥向业务方配置的 `notify_url` 发送 `POST`，`Content-Type: application/json`。业务方提供路由，使用 `SourceSystem` 和 `CommunicationKey` 认证，不需要后台 JWT。HTTP 和 NSQ 事件信封、回执和业务指令最多 32 KiB，明文最多 16 KiB。以下 JSON 均为加密前或解密后的正文。
+
+| 必填参数 | 类型 | 说明 |
+|---|---|---|
+| `request` | `*http.Request` | 原始回调，方法、路径和未读取的请求体须保留。SDK 读取正文，使用 `POST ` 加 `URL.Path` 认证，空路径按 `/`，不含查询串 |
+| `event` | `HTTPEvent` | 传回成功解密得到的原对象，内嵌 `Envelope` 并保留认证路径，不可自行构造或修改 |
+| `httpStatus` | `int` | 实际写回的 HTTP 状态码，200 至 599，排除不能带响应正文的 204、205、304。成功回执须为 2xx |
+| `status` | `AckStatus` | `AckReceived` 或 `AckFailed`，不自动推断 |
+| `detail` | `string` | 成功传空字符串；失败可传 UTF-8 原因，最多 512 字节，无说明传空字符串 |
+
+`DecryptHTTPEvent` 返回已认证事件、原始正文和错误。请求 `reply_to` 必须为空，时间允许过去 300 秒至未来 30 秒。来源、时效、路径、信封字段或认证失败返回 `ErrInvalidEnvelope`，无可信事件及正文；读取失败返回读取错误。接入方应在解密后按系统和 nonce 跨实例防重放，核对业务归属并按事件编号幂等处理。
+
+`EncryptHTTPAck` 返回可直接写入原响应的 JSON 字节及错误。信封生成新 `message_id` 和 nonce，`reply_to` 为原事件编号；用实际状态码认证，不再向信桥请求回执接口。参数无效返回 `ErrInvalidEnvelope`。超时、空响应或无效响应不是业务成功。
+
+```json
+{"type":"event_ack","status":"received"}
+```
+
+```json
+{"type":"event_ack","status":"failed","error":"绑定申请已失效"}
+```
+
+事件包括 `wechat.subscribe`、`wechat.scan`、`wechat.binding_success` 和 `wechat.send_result`。NSQ 解密后得到同样的正文。事件字段和示例见[业务事件通知-接口文档.md](../../../youxiaodi/docs/接口文档/业务事件通知-接口文档.md#关注与扫码事件)，调用示例见 [README.md](../../README.md#http-接收事件)。
+
+## 业务指令
+
+`PublishWechatUnbind`、`SendWechatText` 和 `SendWechatTemplate` 共用以下约定。`ctx` 必填且不可为 `nil`。`messageID` 为调用方指定的外层消息编号，必填，匹配 `^[A-Za-z0-9._:-]{1,64}$`。使用当前系统的通信密钥，只能操作所属主体。SDK 不自动重试、不切换方式。
+
+| 方式 | 发送及返回 |
+|---|---|
+| HTTP | 加密 `POST /api/business/wechat/command`，认证上下文同方法及路径。校验响应来源、时效、实际状态码、nonce 及 `reply_to`。`nil` 表示信桥已处理指令，即使没有回调地址也能提交 |
+| NSQ | 发布到 `NSQ.AckNSQDAddress` 的 `AckTopic`，context 为 `nsq`、状态为 `0`、`reply_to` 为空。`nil` 只表示 NSQ 发布成功。已进入 `Publish` 的请求不由 `ctx` 中断 |
+
+HTTP 成功和失败示例：
+
+```json
+{"code":"SUCCESS","message":"微信业务指令已处理","data":null}
+```
+
+```json
+{"code":"TARGET_NOT_FOUND","message":"业务主体或公众号不存在或不匹配","data":null}
+```
+
+`code`、`message` 为字符串，`data` 固定为 `null`。加密业务错误返回 `*BusinessError`：400 `INVALID_PARAMETERS` 参数错误、403 `COMMUNICATION_MISMATCH` 方式不符、404 `TARGET_NOT_FOUND` 目标不存在、409 `REQUEST_REPLAYED` 重复 nonce、503 `QUERY_FAILED` 或 `COMMAND_FAILED` 服务异常。空响应返回 `*HTTPStatusError`，不可信信封或本地协议参数错误返回 `ErrInvalidEnvelope`，传输错误直接返回或包装原错误。
+
+### 客服文本与模板消息
+
+```go
+func (c *Client) SendWechatText(ctx context.Context, messageID string, input WechatTextRequest) error
+func (c *Client) SendWechatTemplate(ctx context.Context, messageID string, input WechatTemplateRequest) error
+```
+
+| `input` 字段 | 类型 | 协议字段 | 必填及规则 |
+|---|---|---|---|
+| `AgentID` | string | `agent_id` | 两者必填，主体 ID，最多 64 字节 |
+| `OpenID` | string | `open_id` | 两者必填，微信接收人，最多 128 字节 |
+| `AppID` | string | `app_id` | 仅文本必填，当前公众号，最多 64 字节 |
+| `Content` | string | `content` | 仅文本必填，非空白 UTF-8，最多 2048 字节，不含 NUL |
+| `TemplateCode` | string | `template_code` | 仅模板必填，字母开头，1 至 64 位字母、数字、下划线或连字符，须获授权且模板已启用 |
+| `Data` | `map[string]string` | `data` | 仅模板必填，`first_context` 至 `sixth_context` 中的 1 至 6 项，值与文本约束相同 |
+| `URL` | string | `url` | 仅模板可选，默认空；HTTP/HTTPS 跳转地址，最多 2048 字节，无用户信息、换行及 NUL |
+
+```json
+{"type":"send_text","agent_id":"2","app_id":"wxExample","open_id":"openDemo","content":"已处理"}
+```
+
+```json
+{"type":"send_template","agent_id":"2","open_id":"openDemo","template_code":"alert","data":{"first_context":"已处理"}}
+```
+
+返回 `nil` 不等于微信已送达。发送结果按已配置的事件方向通知，外层沿用指令 `message_id`，正文 `status` 为 `sent`、`failed` 或 `unknown`。两种方式均不按编号去重，重复提交可能再次发送。详见[业务事件通知-接口文档.md](../../../youxiaodi/docs/接口文档/业务事件通知-接口文档.md#业务发送结果)。
+
 ## 微信解绑通知
 
 接入方校验权限并完成本地解绑后，调用 `Client.PublishWechatUnbind` 通知信桥记录历史。原同步 HTTP 解绑方法已移除。SDK 不查询当前公众号、不执行解绑、不自动重试。
 
-发布地址为 `NSQ.AckNSQDAddress`，Topic 为 `NSQ.AckTopic`，对应信桥为该系统开启的专属监听配置。通过客户端 `SourceSystem` 和 `CommunicationKey` 认证，无需后台登录。与回执共用 NSQ 信封：context 为 `nsq`、状态为 `0`、`reply_to` 为空字符串，每次加密生成新 nonce。
+通过[业务指令](#业务指令)所选方式上报历史，不要求公众号仍关联当前主体。
 
 ```go
 func (c *Client) PublishWechatUnbind(ctx context.Context, messageID string, event WechatUnbindEvent) error
@@ -105,9 +186,9 @@ func (c *Client) PublishWechatUnbind(ctx context.Context, messageID string, even
 {"type":"unbind","agent_id":"2","app_id":"wx001","user_id":"100","open_id":"openid_A","occurred_at":1796083200}
 ```
 
-返回 `error`，无 HTTP 响应、业务错误码或二次回执。方法等待 NSQ 发布结果，不等待信桥消费；已进入 `Publish` 的请求不由 `ctx` 中断。
+返回 `error`，不产生二次回执。
 
-- 成功示例：`err == nil`，只表示 NSQ 已确认发布，不表示信桥已写入历史。
+- 成功示例：`err == nil`，HTTP 表示指令已处理，NSQ 仅表示已发布。
 - 失败示例：`OpenID` 为空时返回 `信桥加密信封无效: unbind 身份字段无效`。参数或信封无效可用 `errors.Is(err, xinqiao.ErrInvalidEnvelope)` 判断。未配置发布地址或 Topic 返回包装的 `ErrInvalidConfig`，客户端已关闭返回 `ErrClientClosed`。
 - `ctx` 为空返回 `context 不能为空`；发布前发现取消或超时返回 `ctx.Err()`。加密、连接或发布异常返回对应错误，不回滚本地解绑。
 
@@ -126,12 +207,9 @@ type Delivery interface {
 
 type EventHandler func(context.Context, Delivery)
 
-type EventConsumer interface {
-    Start(ctx context.Context, handler EventHandler) error
-    Stop() error
-}
-
 func (c *Client) NewEventConsumer() (*EventConsumer, error)
+func (c *EventConsumer) Start(ctx context.Context, handler EventHandler) error
+func (c *EventConsumer) Stop() error
 func (c *Client) DecryptEvent(body []byte) (Envelope, []byte, error)
 ```
 
@@ -139,7 +217,7 @@ func (c *Client) DecryptEvent(body []byte) (Envelope, []byte, error)
 
 调用方必须显式调用 `Finish` 或 `Requeue`。二者均只能对一条投递生效一次；handler 返回时都未调用，则消息保持未确认，由 NSQ 按自身超时规则处理。SDK 不根据解密或业务处理结果自动选择。
 
-## 事件回执
+## NSQ 事件回执
 
 ```go
 type AckStatus string

@@ -1,6 +1,6 @@
 # xinqiao-go-sdk
 
-信桥 Go SDK，封装公众号状态查询、二维码申请、微信解绑通知、加密信封、NSQ 原始消息监听和事件回执。SDK 只提供协议与传输能力，不包含业务账号映射、权限或登录态逻辑。
+信桥 Go SDK，支持 HTTP 或 NSQ 收取微信事件、回执、上报解绑、发送客服文本和模板消息。公众号状态查询和二维码申请始终走加密 HTTP。SDK 不处理业务账号映射、权限或登录态。
 
 ## 安装
 
@@ -10,22 +10,31 @@ go get github.com/qingfeng-studio/xinqiao-go-sdk
 
 需要 Go 1.22 或更新版本。
 
-## 查询主体当前公众号
+## 选择通信方式
 
-使用下方初始化的 client 调用 `status, err := client.GetWechatStatus(ctx, "1")`。返回 AgentID、AppID、ConfigStatus 和可空的 Status（*int）。先检查 err 和返回的主体，再解引用非空状态。SDK 不自动重试。详见 [信桥 Go SDK-接口文档.md](<docs/接口文档/信桥 Go SDK-接口文档.md#公众号状态查询>)。
-
-## 创建二维码
+新客户端默认 HTTP，无需 NSQ。**原 NSQ 接入方升级时须显式设置 `CommunicationType: xinqiao.CommunicationNSQ`**，不能仅填写队列地址。收发方式与信桥登记的设置保持一致，失败不自动重试或切换通道。
 
 ```go
 client, err := xinqiao.NewClient(xinqiao.Config{
     BaseURL:          "https://signal-bridge.example.com",
     SourceSystem:     "gooki-tools",
     CommunicationKey: os.Getenv("XINQIAO_COMMUNICATION_KEY"),
+    CommunicationType: xinqiao.CommunicationHTTP,
 })
 if err != nil {
     return err
 }
+```
 
+客户端可复用，进程退出前调用 `client.Close()`。队列配置见 [NSQ 配置](#nsq-配置)。
+
+## 查询主体当前公众号
+
+使用上方初始化的 client 调用 `status, err := client.GetWechatStatus(ctx, "1")`。返回 AgentID、AppID、ConfigStatus 和可空的 Status（*int）。先检查 err 和返回的主体，再解引用非空状态。SDK 不自动重试。详见 [信桥 Go SDK-接口文档.md](<docs/接口文档/信桥 Go SDK-接口文档.md#公众号状态查询>)。
+
+## 创建二维码
+
+```go
 qr, err := client.CreateQRCode(ctx, xinqiao.QRCodeRequest{
     AgentID: "gooki-tools",
     Type:    "login",
@@ -38,12 +47,66 @@ if err != nil {
 
 `Type`、`AgentID`、`Params` 和 `ExpireSeconds` 由调用方给定。SDK 不解释业务参数或选择二维码用途。
 
-## 微信解绑通知
+## HTTP 接收事件
 
-同步解绑方法已移除。接入方先校验权限、保留原绑定身份，实际完成本地解绑后，再使用已配置 `NSQ.AckNSQDAddress` 和 `NSQ.AckTopic` 的客户端发布通知。主体已切换公众号时仍传原 AppID 和 OpenID。
+在信桥登记业务系统的公网回调地址，如 `https://example.com/wechat/events`。地址留空时不推送事件，仍可主动提交指令。保留回调路径，信桥等待加密响应的超时为 5 秒。
+
+以下 `acceptNonce` 和 `handleApplicationEvent` 由接入方实现。前者按来源和 nonce 在共享存储中原子判重，有效期覆盖 330 秒，存储故障时拒绝处理。后者核对主体和业务归属，按事件编号幂等处理，本地处理成功才返回 `nil`。
 
 ```go
-err := client.PublishWechatUnbind(ctx, "unbind:1796083200:100:001", xinqiao.WechatUnbindEvent{
+mux.HandleFunc("POST /wechat/events", func(w http.ResponseWriter, r *http.Request) {
+    event, plaintext, err := client.DecryptHTTPEvent(r)
+    if err != nil {
+        w.WriteHeader(http.StatusUnauthorized)
+        return
+    }
+    if !acceptNonce(r.Context(), event.SourceSystem, event.Nonce) {
+        w.WriteHeader(http.StatusConflict)
+        return
+    }
+    status, detail := xinqiao.AckReceived, ""
+    if err := handleApplicationEvent(r.Context(), event.Envelope, plaintext); err != nil {
+        status, detail = xinqiao.AckFailed, "业务处理失败"
+    }
+    reply, err := client.EncryptHTTPAck(event, http.StatusOK, status, detail)
+    if err != nil {
+        w.WriteHeader(http.StatusInternalServerError)
+        return
+    }
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(http.StatusOK)
+    _, _ = w.Write(reply)
+})
+```
+
+HTTP 回执直接写回原请求，不调用 `PublishEventAck`。认证失败或无法确认业务结果时不能回执成功。`wechat.binding_success` 只表示信桥取得微信身份，本地绑定成功后才确认。
+
+## 发送客服文本和模板消息
+
+两种方式共用以下调用。每次发送由调用方提供独立的消息编号，示例编号仅用于展示。
+
+```go
+if err := client.SendWechatText(ctx, "text:100:001", xinqiao.WechatTextRequest{
+    AgentID: "2", AppID: "wxExample", OpenID: "openDemo", Content: "已处理",
+}); err != nil {
+    return err
+}
+if err := client.SendWechatTemplate(ctx, "template:100:002", xinqiao.WechatTemplateRequest{
+    AgentID: "2", OpenID: "openDemo", TemplateCode: "alert",
+    Data: map[string]string{"first_context": "已处理"},
+}); err != nil {
+    return err
+}
+```
+
+HTTP 指令超时 5 秒，`nil` 表示信桥已处理；NSQ 的 `nil` 只表示发布成功。处理 `wechat.send_result` 时，按外层 `MessageID` 关联原指令，读取正文 `status`（`sent`、`failed`、`unknown`）。**发送不按消息编号去重，超时后重复提交可能重复发送。** 错误分类见[信桥 Go SDK-接口文档.md](docs/接口文档/信桥%20Go%20SDK-接口文档.md#业务指令)。
+
+## 微信解绑通知
+
+接入方先校验权限、保留原绑定身份，实际完成本地解绑后，再异步调用 SDK 通知信桥记录历史。主体已切换公众号时仍传原 AppID 和 OpenID。
+
+```go
+err = client.PublishWechatUnbind(ctx, "unbind:1796083200:100:001", xinqiao.WechatUnbindEvent{
     AgentID: "2",
     AppID: "wx001",
     UserID: "100",
@@ -55,9 +118,9 @@ if err != nil {
 }
 ```
 
-每次解绑使用独立的消息编号和实际发生时间。同一事件如需重发，沿用原编号和时间。方法只等待 NSQ 发布结果，不等待信桥入库，不自动重试，失败不回滚本地解绑。详见[信桥 Go SDK-接口文档.md](docs/接口文档/信桥%20Go%20SDK-接口文档.md#微信解绑通知)。
+每次解绑使用独立的消息编号和实际发生时间。HTTP 等待指令处理结果，NSQ 只等待发布结果。失败不回滚本地解绑。详见[信桥 Go SDK-接口文档.md](docs/接口文档/信桥%20Go%20SDK-接口文档.md#微信解绑通知)。
 
-## 接收扫码事件
+## NSQ 接收事件
 
 `wechat.binding_success` 仅表示取得微信身份。接入方通过 `short_code` 核对申请，按外层 `message_id` 幂等处理，本地绑定成功后才回执 `AckReceived`，拒绝或失败回执 `AckFailed`。普通扫码和关注不代表绑定成功。
 
@@ -91,13 +154,16 @@ if err := consumer.Start(ctx, func(ctx context.Context, delivery xinqiao.Deliver
 
 NSQ `Finish` / `Requeue` 与信桥 `event_ack` 是分开的操作。接入方负责决定何时调用，不由 SDK 根据业务结果自动处理。进程退出时调用 `consumer.Stop()` 和 `client.Close()`。
 
-## 配置
+## NSQ 配置
+
+事件消费组对应信桥的发送配置，`EventChannel` 由接入方选择。指令发布组对应信桥的监听配置，回执、解绑和发送指令共用此组。每组可独立留空，部分填写会导致初始化失败。
 
 ```go
-xinqiao.Config{
+client, err := xinqiao.NewClient(xinqiao.Config{
     BaseURL:          "https://signal-bridge.example.com",
     SourceSystem:     "gooki-tools",
     CommunicationKey: os.Getenv("XINQIAO_COMMUNICATION_KEY"),
+    CommunicationType: xinqiao.CommunicationNSQ,
     NSQ: xinqiao.NSQConfig{
         EventNSQDAddress: "nsqd-events:4150",
         EventTopic:       "gooki-tools-events",
@@ -105,6 +171,9 @@ xinqiao.Config{
         AckNSQDAddress:   "nsqd-commands:4150",
         AckTopic:         "signal-bridge-commands",
     },
+})
+if err != nil {
+    return err
 }
 ```
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,7 +17,10 @@ import (
 	"github.com/nsqio/go-nsq"
 )
 
-const qrcodePath = "/api/business/wechat/qrcode"
+const qrcodePath = "/api/business/wechat/qrcode" // 公众号二维码申请路径
+const commandPath = "/api/business/wechat/command" // HTTP 业务指令路径
+const CommunicationHTTP = "http" // HTTP 事件回调和业务指令
+const CommunicationNSQ = "nsq" // NSQ 双向通信
 
 var (
 	// ErrInvalidConfig indicates missing or malformed SDK configuration.
@@ -32,8 +36,9 @@ type Config struct {
 	BaseURL          string       // Base URL of the 信桥 business HTTP API.
 	SourceSystem     string       // Registered business-system identifier.
 	CommunicationKey string       // 32-byte shared key encoded as unpadded Base64URL.
+	CommunicationType string // 事件和指令的通信方式，留空使用 HTTP
 	HTTPClient       *http.Client // Optional HTTP client; nil uses the SDK default.
-	NSQ              NSQConfig    // Optional NSQ settings for events, receipts and unbind notifications.
+	NSQ              NSQConfig    // NSQ 模式下的事件消费、回执和指令发布配置
 }
 
 // NSQConfig contains independent event receive and command publish settings.
@@ -43,21 +48,22 @@ type NSQConfig struct {
 	EventChannel     string // Channel used by this business-system consumer.
 	EventMaxInFlight int    // Optional consumer concurrency; zero uses go-nsq's default.
 	EventMaxAttempts uint16 // Optional delivery attempt limit; zero uses go-nsq's default.
-	AckNSQDAddress   string // NSQD address that receives event_ack and unbind commands.
+	AckNSQDAddress   string // 接收回执、解绑和发送指令的 NSQD 地址
 	AckTopic         string // Topic configured as the 信桥 listener topic.
 }
 
 // Client calls 信桥 and handles its encrypted message protocol.
 type Client struct {
-	baseURL      string
-	sourceSystem string
-	key          []byte
-	httpClient   *http.Client
-	nsqConfig    NSQConfig
+	baseURL      string // 信桥业务接口地址
+	sourceSystem string // 业务系统标识
+	key          []byte // 双向通信密钥
+	httpClient   *http.Client // 业务 HTTP 客户端
+	communicationType string // 事件和指令共用的通信方式
+	nsqConfig    NSQConfig // NSQ 收发配置
 
-	ackMu       sync.Mutex
-	ackProducer *nsq.Producer
-	closed      bool
+	ackMu       sync.Mutex // 保护发布端和关闭状态
+	ackProducer *nsq.Producer // 回执和指令共用的发布端
+	closed      bool // 客户端是否已关闭
 }
 
 // QRCodeRequest is passed through to the signal bridge QR-code endpoint.
@@ -97,6 +103,16 @@ func (e *HTTPStatusError) Error() string {
 
 // NewClient validates configuration and creates a client without opening network connections.
 func NewClient(config Config) (*Client, error) {
+	switch config.CommunicationType {
+	case "", CommunicationHTTP:
+		config.CommunicationType = CommunicationHTTP
+	case CommunicationNSQ:
+		if err := validateNSQConfig(config.NSQ); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("%w: CommunicationType", ErrInvalidConfig)
+	}
 	parsedURL, err := url.Parse(config.BaseURL)
 	if err != nil || parsedURL == nil ||
 		(parsedURL.Scheme != "http" && parsedURL.Scheme != "https") ||
@@ -127,6 +143,7 @@ func NewClient(config Config) (*Client, error) {
 		sourceSystem: config.SourceSystem,
 		key:          key,
 		httpClient:   httpClient,
+		communicationType: config.CommunicationType,
 		nsqConfig:    config.NSQ,
 	}, nil
 }
@@ -138,7 +155,7 @@ func rejectRedirects(*http.Request, []*http.Request) error {
 // CreateQRCode encrypts and submits one QR-code request; it does not retry the request.
 func (c *Client) CreateQRCode(ctx context.Context, input QRCodeRequest) (QRCode, error) {
 	var result QRCode
-	data, err := c.post(ctx, qrcodePath, input)
+	data, err := c.post(ctx, qrcodePath, "", input)
 	if err != nil {
 		return result, err
 	}
@@ -151,12 +168,56 @@ func (c *Client) CreateQRCode(ctx context.Context, input QRCodeRequest) (QRCode,
 	return result, nil
 }
 
+// HTTPEvent 保留已认证的事件信封和回调路径，供调用方处理后生成关联回执。
+type HTTPEvent struct {
+	Envelope // 原事件信封，包含消息编号和防重放所需的 nonce
+	messageContext string // 原请求用于认证的方法和路径
+}
+
+// DecryptHTTPEvent 读取并认证回调请求；接入方负责跨实例防重放及业务幂等。
+func (c *Client) DecryptHTTPEvent(request *http.Request) (HTTPEvent, []byte, error) {
+	if err := c.ensureOpen(); err != nil {
+		return HTTPEvent{}, nil, err
+	}
+	if c.communicationType != CommunicationHTTP {
+		return HTTPEvent{}, nil, fmt.Errorf("%w: 未选择 HTTP 通信", ErrInvalidConfig)
+	}
+	if request == nil || request.Method != http.MethodPost || request.URL == nil || request.Body == nil {
+		return HTTPEvent{}, nil, ErrInvalidEnvelope
+	}
+	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return HTTPEvent{}, nil, ErrInvalidEnvelope
+	}
+	path := request.URL.Path
+	if path == "" {
+		path = "/"
+	}
+	body, err := io.ReadAll(io.LimitReader(request.Body, maxMessageBytes+1))
+	if err != nil {
+		return HTTPEvent{}, nil, fmt.Errorf("读取信桥回调失败: %w", err)
+	}
+	envelope, err := decodeEnvelope(body, maxMessageBytes)
+	if err != nil || !validHTTPTime(envelope.Timestamp) {
+		return HTTPEvent{}, nil, ErrInvalidEnvelope
+	}
+	messageContext := http.MethodPost + " " + path
+	plaintext, err := decryptEnvelope(c.key, envelope, c.sourceSystem, messageContext, 0)
+	if err != nil {
+		return HTTPEvent{}, nil, err
+	}
+	return HTTPEvent{Envelope: envelope, messageContext: messageContext}, plaintext, nil
+}
+
 // DecryptEvent validates and decrypts a raw 信桥 NSQ envelope without interpreting its business body.
 func (c *Client) DecryptEvent(body []byte) (Envelope, []byte, error) {
 	if err := c.ensureOpen(); err != nil {
 		return Envelope{}, nil, err
 	}
-	envelope, err := decodeEnvelope(body, maxNSQBodyBytes)
+	if c.communicationType != CommunicationNSQ {
+		return Envelope{}, nil, fmt.Errorf("%w: 未选择 NSQ 通信", ErrInvalidConfig)
+	}
+	envelope, err := decodeEnvelope(body, maxMessageBytes)
 	if err != nil {
 		return Envelope{}, nil, err
 	}
@@ -220,7 +281,7 @@ type WechatStatus struct {
 
 // GetWechatStatus 查询主体的当前公众号，不缓存、不判断业务可用性。
 func (c *Client) GetWechatStatus(ctx context.Context, agentID string) (WechatStatus, error) {
-	data, err := c.post(ctx, "/api/business/wechat/status", map[string]string{"agent_id": agentID})
+	data, err := c.post(ctx, "/api/business/wechat/status", "", map[string]string{"agent_id": agentID})
 	if err != nil {
 		return WechatStatus{}, err
 	}
@@ -234,7 +295,7 @@ func (c *Client) GetWechatStatus(ctx context.Context, agentID string) (WechatSta
 	return status, nil
 }
 
-func (c *Client) post(ctx context.Context, path string, input any) (json.RawMessage, error) {
+func (c *Client) post(ctx context.Context, path, messageID string, input any) (json.RawMessage, error) {
 	if ctx == nil {
 		return nil, errors.New("context 不能为空")
 	}
@@ -245,7 +306,7 @@ func (c *Client) post(ctx context.Context, path string, input any) (json.RawMess
 	if err != nil {
 		return nil, fmt.Errorf("序列化HTTP请求失败: %w", err)
 	}
-	envelope, err := encryptEnvelope(c.key, c.sourceSystem, http.MethodPost+" "+path, "", 0, plaintext, "")
+	envelope, err := encryptEnvelope(c.key, c.sourceSystem, http.MethodPost+" "+path, "", 0, plaintext, messageID)
 	if err != nil {
 		return nil, fmt.Errorf("加密HTTP请求失败: %w", err)
 	}
@@ -253,8 +314,17 @@ func (c *Client) post(ctx context.Context, path string, input any) (json.RawMess
 	if err != nil {
 		return nil, fmt.Errorf("序列化信桥信封失败: %w", err)
 	}
-	if len(body) > maxHTTPBodyBytes {
-		return nil, fmt.Errorf("%w: HTTP 请求超过 %d 字节", ErrInvalidEnvelope, maxHTTPBodyBytes)
+	limit := maxHTTPBodyBytes
+	client := c.httpClient
+	if path == commandPath {
+		limit = maxMessageBytes
+		// 指令使用独立超时，不修改查询、二维码或调用方共享的客户端。
+		commandClient := *client
+		commandClient.Timeout = 5 * time.Second
+		client = &commandClient
+	}
+	if len(body) > limit {
+		return nil, fmt.Errorf("%w: HTTP 请求超过 %d 字节", ErrInvalidEnvelope, limit)
 	}
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
@@ -262,28 +332,31 @@ func (c *Client) post(ctx context.Context, path string, input any) (json.RawMess
 		return nil, err
 	}
 	request.Header.Set("Content-Type", "application/json")
-	response, err := c.httpClient.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("调用信桥HTTP接口失败: %w", err)
 	}
 	defer response.Body.Close()
 
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxNSQBodyBytes+1))
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxMessageBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("读取信桥HTTP响应失败: %w", err)
 	}
-	if len(responseBody) > maxNSQBodyBytes {
-		return nil, fmt.Errorf("%w: HTTP 响应超过 %d 字节", ErrInvalidEnvelope, maxNSQBodyBytes)
+	if len(responseBody) > maxMessageBytes {
+		return nil, fmt.Errorf("%w: HTTP 响应超过 %d 字节", ErrInvalidEnvelope, maxMessageBytes)
 	}
 	if len(responseBody) == 0 {
 		return nil, &HTTPStatusError{HTTPStatus: response.StatusCode}
 	}
 
-	responseEnvelope, err := decodeEnvelope(responseBody, maxNSQBodyBytes)
+	responseEnvelope, err := decodeEnvelope(responseBody, maxMessageBytes)
 	if err != nil {
 		return nil, err
 	}
 	if responseEnvelope.ReplyTo != envelope.MessageID {
+		return nil, ErrInvalidEnvelope
+	}
+	if path == commandPath && (responseEnvelope.Nonce == envelope.Nonce || !validHTTPTime(responseEnvelope.Timestamp)) {
 		return nil, ErrInvalidEnvelope
 	}
 	responsePlaintext, err := decryptEnvelope(
@@ -301,6 +374,9 @@ func (c *Client) post(ctx context.Context, path string, input any) (json.RawMess
 	if err := json.Unmarshal(responsePlaintext, &businessResponse); err != nil {
 		return nil, fmt.Errorf("%w: invalid business response", ErrInvalidEnvelope)
 	}
+	if path == commandPath && (businessResponse.Code == "" || string(businessResponse.Data) != "null") {
+		return nil, ErrInvalidEnvelope
+	}
 	if businessResponse.Code != "SUCCESS" {
 		return nil, &BusinessError{
 			HTTPStatus: response.StatusCode,
@@ -310,6 +386,9 @@ func (c *Client) post(ctx context.Context, path string, input any) (json.RawMess
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return nil, &HTTPStatusError{HTTPStatus: response.StatusCode}
+	}
+	if path == commandPath {
+		return nil, nil
 	}
 	if len(bytes.TrimSpace(businessResponse.Data)) == 0 ||
 		bytes.Equal(bytes.TrimSpace(businessResponse.Data), []byte("null")) {

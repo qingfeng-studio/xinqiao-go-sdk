@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,18 +43,43 @@ type nsqDelivery struct {
 	resolved atomic.Bool
 }
 
+func validateNSQConfig(config NSQConfig) error {
+	if config.EventMaxInFlight < 0 {
+		return fmt.Errorf("%w: EventMaxInFlight 不能小于零", ErrInvalidConfig)
+	}
+	if config.EventNSQDAddress != "" || config.EventTopic != "" || config.EventChannel != "" {
+		if !validNSQDAddress(config.EventNSQDAddress) || !nsq.IsValidTopicName(config.EventTopic) ||
+			strings.Contains(config.EventTopic, "#") || !nsq.IsValidChannelName(config.EventChannel) {
+			return fmt.Errorf("%w: 事件消费地址、Topic 或 Channel 无效", ErrInvalidConfig)
+		}
+	}
+	if config.AckNSQDAddress != "" || config.AckTopic != "" {
+		if !validNSQDAddress(config.AckNSQDAddress) || !nsq.IsValidTopicName(config.AckTopic) {
+			return fmt.Errorf("%w: 指令发布地址或 Topic 无效", ErrInvalidConfig)
+		}
+	}
+	return nil
+}
+
+func validNSQDAddress(address string) bool {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host == "" || len(address) > 255 || strings.ContainsAny(host, "/ \t\r\n") {
+		return false
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && number > 0
+}
+
 // NewEventConsumer creates an unconnected consumer from the client's NSQ event settings.
 func (c *Client) NewEventConsumer() (*EventConsumer, error) {
 	if err := c.ensureOpen(); err != nil {
 		return nil, err
 	}
-	if c.nsqConfig.EventNSQDAddress == "" ||
-		c.nsqConfig.EventTopic == "" ||
-		c.nsqConfig.EventChannel == "" {
-		return nil, fmt.Errorf("%w: event NSQ 地址、Topic 或 Channel 未配置", ErrInvalidConfig)
+	if c.communicationType != CommunicationNSQ {
+		return nil, fmt.Errorf("%w: 未选择 NSQ 通信", ErrInvalidConfig)
 	}
-	if c.nsqConfig.EventMaxInFlight < 0 {
-		return nil, fmt.Errorf("%w: EventMaxInFlight 不能小于零", ErrInvalidConfig)
+	if c.nsqConfig.EventNSQDAddress == "" {
+		return nil, fmt.Errorf("%w: event NSQ 地址、Topic 或 Channel 未配置", ErrInvalidConfig)
 	}
 	return &EventConsumer{
 		address:     c.nsqConfig.EventNSQDAddress,

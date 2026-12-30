@@ -17,12 +17,12 @@ import (
 )
 
 const (
-	maxHTTPBodyBytes     = 16 << 10
-	maxNSQBodyBytes      = 32 << 10
-	maxPlaintextBytes    = 16 << 10
-	nsqMessageContext    = "nsq"
-	qrcodeRequestContext = "POST /api/business/wechat/qrcode"
-	maxJavaScriptSafeInt = int64(1<<53 - 1)
+	maxHTTPBodyBytes     = 16 << 10 // 状态查询和二维码申请请求体上限
+	maxMessageBytes      = 32 << 10 // 事件、指令及响应信封上限
+	maxPlaintextBytes    = 16 << 10 // 加密前业务正文上限
+	nsqMessageContext    = "nsq" // NSQ 认证上下文
+	qrcodeRequestContext = "POST /api/business/wechat/qrcode" // 二维码请求认证上下文
+	maxJavaScriptSafeInt = int64(1<<53 - 1) // 信封时间戳上限
 )
 
 var (
@@ -43,16 +43,41 @@ type Envelope struct {
 	Data         string `json:"data"`          // Ciphertext and authentication tag encoded as unpadded Base64URL.
 }
 
+func validHTTPTime(timestamp int64) bool {
+	now := time.Now().Unix()
+	return timestamp >= now-300 && timestamp <= now+30
+}
+
 func decodeEnvelope(raw []byte, maxBytes int) (Envelope, error) {
 	var envelope Envelope
 	if len(raw) == 0 || len(raw) > maxBytes || !utf8.Valid(raw) {
 		return envelope, ErrInvalidEnvelope
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&envelope) != nil || decoder.Decode(new(any)) != io.EOF {
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('{') {
 		return Envelope{}, ErrInvalidEnvelope
 	}
+	// 六个字段必须各出现一次，reply_to 允许空字符串但不能缺失或为 null。
+	var replyTo *string
+	fields := map[string]any{
+		"source_system": &envelope.SourceSystem, "message_id": &envelope.MessageID,
+		"reply_to": &replyTo, "timestamp": &envelope.Timestamp,
+		"nonce": &envelope.Nonce, "data": &envelope.Data,
+	}
+	for decoder.More() {
+		key, err := decoder.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || fields[name] == nil || decoder.Decode(fields[name]) != nil {
+			return Envelope{}, ErrInvalidEnvelope
+		}
+		delete(fields, name)
+	}
+	end, err := decoder.Token()
+	if err != nil || end != json.Delim('}') || len(fields) != 0 || replyTo == nil || decoder.Decode(new(any)) != io.EOF {
+		return Envelope{}, ErrInvalidEnvelope
+	}
+	envelope.ReplyTo = *replyTo
 	return envelope, nil
 }
 
