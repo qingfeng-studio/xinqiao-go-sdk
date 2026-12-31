@@ -48,6 +48,46 @@ func (c *Client) Close() error
 - 失败 `{"code":"SUBJECT_NOT_FOUND","message":"主体不存在或已删除","data":null}`。400 INVALID_PARAMETERS 参数不合法、404 SUBJECT_NOT_FOUND 主体不存在、503 QUERY_FAILED 查询失败返回 *BusinessError。无信封的 HTTP 错误返回 *HTTPStatusError；协议错误见下方错误说明。
 - 不自动重试、不缓存状态。调用方校验主体、选择当前公众号并判断可用性。
 
+## 微信单点登录
+
+```go
+func (c *Client) RequestWechatSSO(ctx context.Context, agentID string) (WechatSSOAddress, error)
+func (c *Client) ExchangeWechatSSO(ctx context.Context, input WechatSSOExchangeRequest) (WechatSSOIdentity, error)
+func (c *Client) LogoutWechatSSO(ctx context.Context, sid string) error
+```
+
+HTTP 和 NSQ 模式均由业务后端通过 HTTPS POST 调用，沿用 `SourceSystem`、`CommunicationKey` 加密认证，不传后台 JWT。默认超时 15 秒，可由 `ctx` 提前取消，不自动重试。`ctx` 不可为 nil，以下请求字段均必填、无默认值。示例为加密前的请求和解密后的响应，成功为 HTTP 200，`code`、`message` 为字符串，`data` 为对象。完整流程见[微信单点登录-接口文档.md](../../../youxiaodi/docs/接口文档/微信单点登录-接口文档.md)。
+
+### 申请认证地址
+
+`RequestWechatSSO` 调用 `/api/business/wechat/sso/request`。业务系统须启用 SSO 并登记回跳地址，主体和关联公众号有效。`agentID` 对应 `agent_id`，为本系统的主体标识字符串，1 至 64 字符，无首尾空白。
+
+- 请求 `{"agent_id":"1"}`。
+- 成功 `{"code":"SUCCESS","message":"请求已处理","data":{"request_id":"0123456789abcdef0123456789abcdef","url":"https://xq.example.com/wechat/sso?request_id=0123456789abcdef0123456789abcdef","expires_at":1800000300}}`。
+- `WechatSSOAddress.RequestID` 为 32 位小写十六进制字符串，`URL` 为仅携带对应 `request_id` 的 HTTPS 认证地址字符串，`ExpiresAt` 为请求到期时间（`int64`，Unix 秒，有效期 5 分钟）。接入方须在跳转前将请求编号关联到发起浏览器。
+
+### 兑换授权码
+
+`ExchangeWechatSSO` 调用 `/api/business/wechat/sso/exchange`。`WechatSSOExchangeRequest` 的 `AgentID`、`RequestID` 为原主体和与发起浏览器核对过的请求编号，`Code` 为回跳携带的信桥一次性授权码，均为字符串。授权码最长有效 60 秒，且不超过会话到期时间。
+
+- 请求 `{"agent_id":"1","request_id":"0123456789abcdef0123456789abcdef","code":"7.0123456789abcdef0123456789abcdef"}`。
+- 成功 `{"code":"SUCCESS","message":"请求已处理","data":{"source_system":"demo","agent_id":"1","app_id":"wxExample","open_id":"oExample","sid":"7.abcdef0123456789abcdef0123456789","expires_at":1800604800}}`。
+- `WechatSSOIdentity` 的 `SourceSystem`、`AgentID`、`AppID`、`OpenID`、`SID` 分别是来源系统、主体、公众号 AppID、公众号 OpenID、统一会话标识，均为字符串。`ExpiresAt` 是原统一会话到期时间（`int64`，Unix 秒）。SDK 核对响应来源和主体；接入方仍须核对当前公众号、有效期和本地账号。
+
+### 统一退出
+
+`LogoutWechatSSO` 调用 `/api/business/wechat/sso/logout`。仅已兑换该会话且仍有关联的业务系统可发起。先退出本地会话，再提交该会话的 `sid` 字符串。
+
+- 请求 `{"sid":"7.abcdef0123456789abcdef0123456789"}`。
+- 成功 `{"code":"SUCCESS","message":"请求已处理","data":{"revoked":true}}`。仅布尔值 `revoked=true` 时返回 `nil`，表示统一会话已失效，不表示其他系统均已处理通知。失败不回滚本地退出。
+
+### 错误与通知
+
+- 三个方法的业务失败均返回 `*BusinessError`。示例 `{"code":"SSO_INVALID","message":"登录请求无效或已过期，请从原系统重新登录","data":null}`。HTTP 400 `SSO_INVALID` 表示参数、配置、凭据、时效或归属无效，包括重复兑换；HTTP 503 `SSO_UNAVAILABLE` 表示存储、微信或认证服务异常。
+- 非 HTTPS 的 `BaseURL` 返回包装的 `ErrInvalidConfig`。无响应正文返回 `*HTTPStatusError`；信封无效、成功数据缺失、认证地址或身份不匹配、未确认注销均可用 `errors.Is(err, xinqiao.ErrInvalidEnvelope)` 判断。超时和取消由调用方处理。
+- 兑换成功即纳入退出通知范围，不另行上报登录结果。`wechat.sso_logout` 仅投递到业务系统。按[业务事件通知-接口文档.md](../../../youxiaodi/docs/接口文档/业务事件通知-接口文档.md#单点登录退出通知)校验来源和明确的 `logout_scope`。`system` 按 `sid` 处理，不要求主体；`subject` 须核对主体，按 `sid + agent_id` 处理。不得根据字段缺失推断范围。
+- HTTP 使用 `DecryptHTTPEvent` 和 `EncryptHTTPAck`，NSQ 使用 `DecryptEvent` 和 `PublishEventAck`。清理匹配的会话及待选记录后显式回执；校验通过但无匹配也回执 `AckReceived`，校验或处理失败回执 `AckFailed`。见 [README.md](../../README.md#接收退出通知)。
+
 ## 二维码申请
 
 ```go
@@ -108,7 +148,7 @@ func (c *Client) EncryptHTTPAck(event HTTPEvent, httpStatus int, status AckStatu
 {"type":"event_ack","status":"failed","error":"绑定申请已失效"}
 ```
 
-事件包括 `wechat.subscribe`、`wechat.scan`、`wechat.binding_success` 和 `wechat.send_result`。NSQ 解密后得到同样的正文。事件字段和示例见[业务事件通知-接口文档.md](../../../youxiaodi/docs/接口文档/业务事件通知-接口文档.md#关注与扫码事件)，调用示例见 [README.md](../../README.md#http-接收事件)。
+事件包括 `wechat.subscribe`、`wechat.scan`、`wechat.binding_success`、`wechat.send_result` 和 [wechat.sso_logout](#错误与通知)。NSQ 解密后得到同样的正文。事件字段和示例见[业务事件通知-接口文档.md](../../../youxiaodi/docs/接口文档/业务事件通知-接口文档.md#关注与扫码事件)，调用示例见 [README.md](../../README.md#http-接收事件)。
 
 ## 业务指令
 

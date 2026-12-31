@@ -1,6 +1,6 @@
 # xinqiao-go-sdk
 
-信桥 Go SDK，支持 HTTP 或 NSQ 收取微信事件、回执、上报解绑、发送客服文本和模板消息。公众号状态查询和二维码申请始终走加密 HTTP。SDK 不处理业务账号映射、权限或登录态。
+信桥 Go SDK，支持 HTTP 或 NSQ 收取微信事件、回执、上报解绑、发送客服文本和模板消息。公众号状态查询、二维码申请和微信单点登录请求始终走加密 HTTP。SDK 不处理业务账号映射、权限或登录态。
 
 ## 安装
 
@@ -32,6 +32,59 @@ if err != nil {
 
 使用上方初始化的 client 调用 `status, err := client.GetWechatStatus(ctx, "1")`。返回 AgentID、AppID、ConfigStatus 和可空的 Status（*int）。先检查 err 和返回的主体，再解引用非空状态。SDK 不自动重试。详见 [信桥 Go SDK-接口文档.md](<docs/接口文档/信桥 Go SDK-接口文档.md#公众号状态查询>)。
 
+## 微信单点登录
+
+两种通信模式均使用 HTTPS `BaseURL` 调用以下方法。先在业务后端申请认证地址，失败或超时时由业务系统回退密码登录。
+
+```go
+address, err := client.RequestWechatSSO(ctx, agentID)
+if err != nil {
+    return err
+}
+```
+
+将 `address.RequestID` 和原主体关联到发起浏览器，按 `address.ExpiresAt` 设置有效期，再跳转 `address.URL`。回跳时先核对浏览器和原请求编号，再使用信桥返回的 `code` 兑换一次，不自动重试。
+
+```go
+identity, err := client.ExchangeWechatSSO(ctx, xinqiao.WechatSSOExchangeRequest{
+    AgentID:   agentID,
+    RequestID: requestID,
+    Code:      code,
+})
+if err != nil {
+    return err
+}
+```
+
+核对当前公众号和会话有效期后，用 `identity.AppID`、`identity.OpenID` 匹配本地账号。待选记录和登录会话关联 `identity.SID`，沿用 `identity.ExpiresAt`。兑换成功即纳入退出通知范围，无须上报登录结果。
+
+用户主动退出 SSO 会话时，先注销本地会话，再调用 `err := client.LogoutWechatSSO(ctx, sid)`。失败不恢复本地会话。不要记录认证链接、授权码或 `sid`。错误类型见 [信桥 Go SDK-接口文档.md](<docs/接口文档/信桥 Go SDK-接口文档.md#微信单点登录>)。
+
+### 接收退出通知
+
+[HTTP 接收事件](#http-接收事件)和 [NSQ 接收事件](#nsq-接收事件)共用下列业务处理逻辑。在 `handleApplicationEvent` 中解析正文并核对来源后，先按事件类型分流，不要统一要求 `agent_id`。以下为接入方处理 `wechat.sso_logout` 的示例，`revokeSystem` 和 `revokeSubject` 均需同时清理匹配的会话和待选记录。
+
+```go
+if event.Type == "wechat.sso_logout" {
+    if event.SID == "" || event.Status != "revoked" {
+        return errors.New("退出通知无效")
+    }
+    switch event.LogoutScope {
+    case "system":
+        return revokeSystem(ctx, event.SID)
+    case "subject":
+        if event.SubjectID <= 0 || event.AgentID == "" || event.AgentID != agentID {
+            return errors.New("退出主体无效")
+        }
+        return revokeSubject(ctx, event.SID, event.AgentID)
+    default:
+        return errors.New("退出范围无效")
+    }
+}
+```
+
+通知只发给业务系统。校验通过且无匹配记录时也返回 `nil`，由接收入口回执 `AckReceived`；校验或处理失败回执 `AckFailed`。收到通知不再次发起统一退出。
+
 ## 创建二维码
 
 ```go
@@ -51,7 +104,7 @@ if err != nil {
 
 在信桥登记业务系统的公网回调地址，如 `https://example.com/wechat/events`。地址留空时不推送事件，仍可主动提交指令。保留回调路径，信桥等待加密响应的超时为 5 秒。
 
-以下 `acceptNonce` 和 `handleApplicationEvent` 由接入方实现。前者按来源和 nonce 在共享存储中原子判重，有效期覆盖 330 秒，存储故障时拒绝处理。后者核对主体和业务归属，按事件编号幂等处理，本地处理成功才返回 `nil`。
+以下 `acceptNonce` 和 `handleApplicationEvent` 由接入方实现。前者按来源和 nonce 在共享存储中原子判重，有效期覆盖 330 秒，存储故障时拒绝处理。后者按事件类型核对业务归属，按事件编号幂等处理，本地处理成功才返回 `nil`。
 
 ```go
 mux.HandleFunc("POST /wechat/events", func(w http.ResponseWriter, r *http.Request) {
